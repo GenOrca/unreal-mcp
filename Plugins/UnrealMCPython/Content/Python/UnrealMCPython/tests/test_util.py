@@ -64,8 +64,11 @@ class TestUtilActions(MCPTestCase):
         self.assertEqual(len(cur["location"]), 3)
         try:
             r = self.call("util_actions", "ue_set_viewport_camera",
-                          location=[500.0, 500.0, 500.0], rotation=[0.0, 90.0, 0.0])
+                          location=[500.0, 500.0, 500.0], rotation=[-20.0, 90.0, 0.0])
             self.assertSuccess(r)
+            now = self.call("util_actions", "ue_get_viewport_camera")
+            for got, want in zip(now["rotation"], (-20.0, 90.0, 0.0)):  # pitch, yaw, roll
+                self.assertAlmostEqual(got, want, places=2)
         finally:
             self.call("util_actions", "ue_set_viewport_camera",
                       location=cur["location"], rotation=cur["rotation"])

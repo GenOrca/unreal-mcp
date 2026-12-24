@@ -543,7 +543,7 @@ def _serialize_ue_value(value):
         return [value.x, value.y, value.z]
     if isinstance(value, unreal.Rotator):
         return [value.pitch, value.yaw, value.roll]
-    if isinstance(value, unreal.LinearColor):
+    if isinstance(value, (unreal.LinearColor, unreal.Color)):
         return [value.r, value.g, value.b, value.a]
     if isinstance(value, unreal.Name):
         return str(value)
@@ -552,27 +552,86 @@ def _serialize_ue_value(value):
     # Fallback for enums and other types
     return str(value)
 
+def _struct_from_json(current_value, new_value, fields):
+    """Copy a struct, overriding fields from a dict (any key case) or a list in `fields` order."""
+    result = current_value.copy()
+    if isinstance(new_value, dict):
+        by_name = {f.replace("_", ""): f for f in fields}
+        for key, item in new_value.items():
+            # Accept Unreal spellings (R, Pitch, bEnabled) as well as Python ones.
+            name = by_name.get(str(key).lower().replace("_", ""), key)
+            current_field = result.get_editor_property(name)
+            result.set_editor_property(name, _convert_value_for_property(current_field, item))
+        return result
+    # Alpha is optional, everything else is required.
+    required = len(fields) - 1 if fields[-1:] == ("a",) else len(fields)
+    if not required <= len(new_value) <= len(fields):
+        raise ValueError(f"Expected a list of {list(fields)} for {type(current_value).__name__}, got {new_value!r}.")
+    if len(new_value) < len(fields):
+        result.set_editor_property("a", 255 if isinstance(current_value, unreal.Color) else 1.0)
+    for name, item in zip(fields, new_value):
+        result.set_editor_property(name, _convert_value_for_property(result.get_editor_property(name), item))
+    return result
+
+
+def _enum_from_json(enum_class, new_value):
+    """Look up an enum entry by name ('EHTA_Center', 'EFoo::Bar', 'BAR') or number."""
+    entries = {n: getattr(enum_class, n) for n in dir(enum_class) if n.isupper()}
+    entries = {n: e for n, e in entries.items() if isinstance(e, enum_class)}
+    if isinstance(new_value, str):
+        wanted = new_value.split("::")[-1].replace("_", "").lower()
+        for name, entry in entries.items():
+            if name.replace("_", "").lower() == wanted:
+                return entry
+    elif isinstance(new_value, int) and not isinstance(new_value, bool):
+        for entry in entries.values():
+            if entry.value == new_value:
+                return entry
+    raise ValueError(f"'{new_value}' is not a {enum_class.__name__}. Valid: {', '.join(entries)}")
+
+
+# List order for structs that accept [a, b, c]. unreal.Rotator's own positional order is
+# (roll, pitch, yaw) and unreal.Color's is (b, g, r, a), so never pass these positionally.
+_STRUCT_FIELDS = (
+    (unreal.Vector, ("x", "y", "z")),
+    (unreal.Vector2D, ("x", "y")),
+    (unreal.Rotator, ("pitch", "yaw", "roll")),
+    (unreal.LinearColor, ("r", "g", "b", "a")),
+    (unreal.Color, ("r", "g", "b", "a")),
+)
+
+
 def _convert_value_for_property(current_value, new_value):
-    """Convert a JSON value to the appropriate Unreal type based on the current property value's type."""
-    if isinstance(current_value, unreal.Vector):
-        if isinstance(new_value, (list, tuple)) and len(new_value) == 3:
-            return unreal.Vector(float(new_value[0]), float(new_value[1]), float(new_value[2]))
-    elif isinstance(current_value, unreal.Rotator):
-        if isinstance(new_value, (list, tuple)) and len(new_value) == 3:
-            return unreal.Rotator(float(new_value[0]), float(new_value[1]), float(new_value[2]))
-    elif isinstance(current_value, unreal.LinearColor):
-        if isinstance(new_value, (list, tuple)) and len(new_value) == 4:
-            return unreal.LinearColor(float(new_value[0]), float(new_value[1]), float(new_value[2]), float(new_value[3]))
-    elif isinstance(current_value, unreal.Name):
+    """Convert a JSON value to the Unreal type of the property's current value. Raises ValueError if it can't."""
+    if isinstance(current_value, unreal.StructBase) and isinstance(new_value, (list, tuple, dict)):
+        fields = next((f for cls, f in _STRUCT_FIELDS if isinstance(current_value, cls)), ())
+        # A list for a struct without a known order is left for Unreal to convert.
+        if fields or isinstance(new_value, dict):
+            return _struct_from_json(current_value, new_value, fields)
+        return new_value
+    if isinstance(current_value, unreal.EnumBase):
+        return _enum_from_json(type(current_value), new_value)
+    if isinstance(current_value, unreal.Name):
         return unreal.Name(str(new_value))
-    elif isinstance(current_value, bool):
+    if isinstance(current_value, bool):
+        if isinstance(new_value, str):
+            if new_value.lower() not in ("true", "false"):
+                raise ValueError(f"Expected true or false, got '{new_value}'.")
+            return new_value.lower() == "true"
         return bool(new_value)
-    elif isinstance(current_value, int):
+    if isinstance(current_value, int):
         return int(new_value)
-    elif isinstance(current_value, float):
+    if isinstance(current_value, float):
         return float(new_value)
-    elif isinstance(current_value, str):
+    if isinstance(current_value, str):
         return str(new_value)
+    # Object reference (None when unset): a path string means "load this asset/class".
+    if isinstance(new_value, str) and new_value.startswith("/") and (
+            current_value is None or isinstance(current_value, unreal.Object)):
+        loaded = unreal.load_object(None, new_value)
+        if loaded is None:
+            raise ValueError(f"Could not load '{new_value}'.")
+        return loaded
     # Fallback: return as-is and let UE attempt conversion
     return new_value
 
@@ -613,7 +672,8 @@ def ue_set_property(actor_label: str = None, property_name: str = None, value=No
 
     :param actor_label: Label of the actor to modify.
     :param property_name: UE property name to set.
-    :param value: The value to set (str, int, float, bool, list, or None).
+    :param value: The value to set. Structs take a list ([pitch,yaw,roll], [r,g,b,a]) or a dict,
+        enums an entry name, object references an asset path.
     :return: JSON string indicating success or failure.
     """
     if actor_label is None:
@@ -627,13 +687,14 @@ def ue_set_property(actor_label: str = None, property_name: str = None, value=No
         if not actor:
             return json.dumps({"success": False, "message": f"Actor with label '{actor_label}' not found."})
 
-        # Try to read current value to determine the target type
+        # The current value tells us the target type. A property that can't be read gets the raw
+        # value; a value that can't be converted is an error.
         try:
             current_value = actor.get_editor_property(property_name)
-            converted_value = _convert_value_for_property(current_value, value)
         except Exception:
-            # If we can't read the current value, pass the raw value through
             converted_value = value
+        else:
+            converted_value = _convert_value_for_property(current_value, value)
 
         with unreal.ScopedEditorTransaction(transaction_description) as trans:
             actor.set_editor_property(property_name, converted_value)
