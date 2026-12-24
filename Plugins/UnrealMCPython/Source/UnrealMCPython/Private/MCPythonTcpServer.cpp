@@ -224,6 +224,13 @@ bool FMCPythonTcpServer::Start(const FString& InIP, uint16 InPort)
     TcpListener = MakeShared<FTcpListener>(Endpoint, FTimespan::FromMilliseconds(100), false);
     TcpListener->OnConnectionAccepted().BindRaw(this, &FMCPythonTcpServer::HandleIncomingConnection);
 
+    // Requests must NOT run as task-graph game-thread tasks (AsyncTask(GameThread)): anything
+    // that pumps the task graph from inside one re-enters it and asserts (RecursionGuard on
+    // imports), and such a task can also land in the middle of a world tick (TickTaskManager
+    // assert on level loads). The core ticker runs once per frame, outside both.
+    TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateRaw(this, &FMCPythonTcpServer::ProcessNextRequest), 0.0f);
+
     bShouldRun = true;
     UE_LOG(LogMCPython, Log, TEXT("TCP server started at %s:%d."), *InIP, InPort);
     return true;
@@ -233,14 +240,39 @@ void FMCPythonTcpServer::Stop()
 {
 	bShouldRun = false;
 	TcpListener.Reset();
+
+	if (TickerHandle.IsValid())
+	{
+		FTSTicker::RemoveTicker(TickerHandle);
+		TickerHandle.Reset();
+	}
+
+	FMCPythonPendingRequest Request;
+	while (PendingRequests->Dequeue(Request))
+	{
+		Request.ClientSocket->Close();
+		ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Request.ClientSocket);
+	}
+
 	UE_LOG(LogMCPython, Log, TEXT("TCP server stopped."));
+}
+
+bool FMCPythonTcpServer::ProcessNextRequest(float DeltaTime)
+{
+	// One request per frame, so the engine always gets a full tick between two commands.
+	FMCPythonPendingRequest Request;
+	if (PendingRequests->Dequeue(Request))
+	{
+		ProcessDataOnGameThread(Request.Data, Request.ClientSocket, Request.ClientEndpoint);
+	}
+	return true;
 }
 
 bool FMCPythonTcpServer::HandleIncomingConnection(FSocket* ClientSocket, const FIPv4Endpoint& ClientEndpoint)
 {
     UE_LOG(LogMCPython, Verbose, TEXT("Incoming connection from %s"), *ClientEndpoint.ToString());
 
-    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [this, ClientSocket, ClientEndpoint]() {
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [Queue = PendingRequests, ClientSocket, ClientEndpoint]() {
         TArray<uint8> ReceivedData;
 
         // Wait (bounded) for the client to actually send something. Liveness
@@ -282,9 +314,7 @@ bool FMCPythonTcpServer::HandleIncomingConnection(FSocket* ClientSocket, const F
 
         FString ReceivedString = FString(UTF8_TO_TCHAR(reinterpret_cast<const char*>(ReceivedData.GetData())));
 
-        AsyncTask(ENamedThreads::GameThread, [this, ReceivedString, ClientSocket, ClientEndpoint]() {
-            ProcessDataOnGameThread(ReceivedString, ClientSocket, ClientEndpoint);
-        });
+        Queue->Enqueue(FMCPythonPendingRequest{ MoveTemp(ReceivedString), ClientSocket, ClientEndpoint });
     });
 
     return true;
