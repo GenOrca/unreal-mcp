@@ -177,6 +177,78 @@ class TestBlueprintActions(MCPTestCase):
                       property_name="Intensity", value="5000.0")
         self.assertSuccess(r)
 
+    # ── SpawnActor, pin defaults, component classes ──────────────────────────────
+
+    def _try_add_node(self, **node_json):
+        return self.call("blueprint_actions", "ue_add_blueprint_node",
+                         asset_path=self._bp_path, node_json=node_json)
+
+    def _pin(self, node_name, pin_name):
+        info = self.call("blueprint_actions", "ue_get_blueprint_graph_info", asset_path=self._bp_path)
+        node = next(n for n in info["nodes"] if n["node_name"] == node_name)
+        return next(p for p in node["pins"] if p["pin_name"] == pin_name)
+
+    def _node_count(self):
+        return len(self.call("blueprint_actions", "ue_get_blueprint_graph_info",
+                             asset_path=self._bp_path)["nodes"])
+
+    def _add_component(self, cls, name):
+        r = self.call("blueprint_actions", "ue_add_component_to_blueprint", asset_path=self._bp_path,
+                      component_class_path=cls, component_name=name)
+        self.assertSuccess(r)
+        return r
+
+    def _assert_compiles(self):
+        self.assertSuccess(self.call("blueprint_actions", "ue_compile_blueprint", asset_path=self._bp_path))
+
+    def test_spawn_actor_node(self):
+        self._skip_if_no_bp()
+        # Without a class this used to assert and kill the editor (#65).
+        self.assertSuccess(self._try_add_node(type="SpawnActor"))
+        r = self._try_add_node(type="SpawnActor", class_path="/Script/Engine.PointLight")
+        self.assertSuccess(r)
+        self.assertIn("Point", r["node_title"])
+
+    def test_spawn_actor_node_bad_class(self):
+        self._skip_if_no_bp()
+        before = self._node_count()
+        self.assertFalse(self._try_add_node(type="SpawnActor", class_path="/Script/Engine.NoSuchActor").get("success"))
+        self.assertFalse(self._try_add_node(type="SpawnActor", class_path="/Script/Engine.Texture2D").get("success"))
+        self.assertEqual(self._node_count(), before)
+
+    def test_pin_defaults_object_and_class(self):
+        self._skip_if_no_bp()
+        path = "/Engine/EngineSounds/WhiteNoise.WhiteNoise"
+        r = self._try_add_node(type="CallFunction", function_name="PlaySound2D", target="GameplayStatics",
+                           pin_defaults={"Sound": path, "VolumeMultiplier": 0.5, "bIsUISound": False})
+        self.assertSuccess(r)
+        self.assertEqual(self._pin(r["node_name"], "Sound").get("default_object"), path)
+        self.assertSuccess(self._try_add_node(type="CallFunction", function_name="GetAllActorsOfClass",
+                                          target="GameplayStatics",
+                                          pin_defaults={"ActorClass": "/Script/Engine.PointLight"}))
+        self._assert_compiles()
+
+    def test_pin_defaults_invalid_leaves_no_node(self):
+        self._skip_if_no_bp()
+        before = self._node_count()
+        for defaults in ({"Sound": "/Game/No/Such.Such"}, {"VolumeMultiplier": "loud"}, {"NoSuchPin": "1"}):
+            r = self._try_add_node(type="CallFunction", function_name="PlaySound2D",
+                               target="GameplayStatics", pin_defaults=defaults)
+            self.assertFalse(r.get("success"), defaults)
+        self.assertEqual(self._node_count(), before)
+
+    def test_add_component_class_resolution(self):
+        self._skip_if_no_bp()
+        # Wrong module, right class: resolved by name.
+        self.assertEqual(self._add_component("/Script/WrongModule.SpotLightComponent", "Spot")["component_class"],
+                         "SpotLightComponent")
+        for cls, hint in (("/Script/Engine.SpotLight", "not a component"),
+                          ("/Script/Engine.SpotLightCompo", "SpotLightComponent")):
+            r = self.call("blueprint_actions", "ue_add_component_to_blueprint", asset_path=self._bp_path,
+                          component_class_path=cls, component_name="Bad")
+            self.assertFalse(r.get("success"))
+            self.assertIn(hint, r["message"])
+
     def test_create_blueprint(self):
         import unreal
         from UnrealMCPython.tests.base import TEST_ROOT

@@ -92,7 +92,9 @@ TArray<UObject*> UMCPythonHelper::GetSelectedBlueprintNodes()
     {
         IAssetEditorInstance* AssetEditorInstance = Subsystem->FindEditorForAsset(Asset, false);
         FAssetEditorToolkit* AssetEditorToolkit = static_cast<FAssetEditorToolkit*>(AssetEditorInstance);
-        if (!AssetEditorToolkit) continue;
+        // Other asset editors (material, animation...) are not FBlueprintEditor; the cast below
+        // would read their memory as one.
+        if (!AssetEditorToolkit || !AssetEditorToolkit->IsBlueprintEditor()) continue;
         TSharedPtr<FTabManager> TabManager = AssetEditorToolkit->GetTabManager();
         if (!TabManager.IsValid()) continue;
         TSharedPtr<SDockTab> Tab = TabManager->GetOwnerTab();
@@ -121,7 +123,9 @@ TArray<FMCPythonBlueprintNodeInfo> UMCPythonHelper::GetSelectedBlueprintNodeInfo
     {
         IAssetEditorInstance* AssetEditorInstance = Subsystem->FindEditorForAsset(Asset, false);
         FAssetEditorToolkit* AssetEditorToolkit = static_cast<FAssetEditorToolkit*>(AssetEditorInstance);
-        if (!AssetEditorToolkit) continue;
+        // Other asset editors (material, animation...) are not FBlueprintEditor; the cast below
+        // would read their memory as one.
+        if (!AssetEditorToolkit || !AssetEditorToolkit->IsBlueprintEditor()) continue;
         TSharedPtr<FTabManager> TabManager = AssetEditorToolkit->GetTabManager();
         if (!TabManager.IsValid()) continue;
         TSharedPtr<SDockTab> Tab = TabManager->GetOwnerTab();
@@ -341,6 +345,68 @@ FString UMCPythonHelper::ListBlueprintVariables(UBlueprint* Blueprint)
 }
 
 // ─── Blueprint Node Creation Helpers ─────────────────────────────────────────
+
+/** Finds a class by full path, Blueprint asset path, or bare name. Null if there is none. */
+static UClass* ResolveClass(const FString& Name)
+{
+    if (Name.IsEmpty())
+        return nullptr;
+
+    if (!Name.Contains(TEXT("/")))
+        return FindFirstObject<UClass>(*Name, EFindFirstObjectOptions::NativeFirst);
+
+    UObject* Loaded = StaticLoadObject(UObject::StaticClass(), nullptr, *Name, nullptr, LOAD_NoWarn | LOAD_Quiet);
+    if (UBlueprint* AsBlueprint = Cast<UBlueprint>(Loaded))
+        return AsBlueprint->GeneratedClass;
+    return Cast<UClass>(Loaded);
+}
+
+/** Sets an input pin default the way the editor does. Returns an error message, empty on success. */
+static FString SetPinDefaultFromString(UEdGraphPin* Pin, const FString& Value)
+{
+    const UEdGraphSchema_K2* Schema = GetDefault<UEdGraphSchema_K2>();
+    const FName Category = Pin->PinType.PinCategory;
+    const bool bIsClass = Category == UEdGraphSchema_K2::PC_Class || Category == UEdGraphSchema_K2::PC_SoftClass;
+    const bool bIsObject = Category == UEdGraphSchema_K2::PC_Object || Category == UEdGraphSchema_K2::PC_SoftObject
+        || Category == UEdGraphSchema_K2::PC_Interface;
+
+    // Hand the schema a full object path, so a missing asset is reported instead of stored as text.
+    FString UseValue = Value;
+    if ((bIsClass || bIsObject) && !Value.IsEmpty() && Value != TEXT("None"))
+    {
+        UObject* Object = bIsClass
+            ? ResolveClass(Value)
+            : StaticLoadObject(UObject::StaticClass(), nullptr, *Value, nullptr, LOAD_NoWarn | LOAD_Quiet);
+        if (!Object)
+            return FString::Printf(TEXT("Could not load %s '%s' for pin '%s'."),
+                bIsClass ? TEXT("class") : TEXT("asset"), *Value, *Pin->GetName());
+        UseValue = Object->GetPathName();
+    }
+
+    // TrySetDefaultValue silently ignores invalid values, so validate first.
+    FString NewValue;
+    TObjectPtr<UObject> NewObject = nullptr;
+    FText NewText;
+    Schema->GetPinDefaultValuesFromString(Pin->PinType, Pin->GetOwningNode(), UseValue, NewValue, NewObject, NewText);
+    const FString Error = Schema->IsPinDefaultValid(Pin, NewValue, NewObject, NewText);
+    if (!Error.IsEmpty())
+        return FString::Printf(TEXT("Invalid default '%s' for pin '%s': %s"), *Value, *Pin->GetName(), *Error);
+
+    Schema->TrySetDefaultValue(*Pin, UseValue);
+    return FString();
+}
+
+static FString JoinInputPinNames(const UEdGraphNode* Node)
+{
+    TArray<FString> Names;
+    for (const UEdGraphPin* Pin : Node->Pins)
+    {
+        if (Pin && !Pin->bHidden && Pin->Direction == EGPD_Input)
+            Names.Add(Pin->GetName());
+    }
+    return FString::Join(Names, TEXT(", "));
+}
+
 
 static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint, const TSharedPtr<FJsonObject>& NodeJson, FString& OutError)
 {
@@ -641,12 +707,33 @@ static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint
     }
     else if (NodeType == TEXT("SpawnActor"))
     {
+        FString ClassPath;
+        for (const TCHAR* Key : { TEXT("class_path"), TEXT("actor_class"), TEXT("class") })
+        {
+            if (NodeJson->TryGetStringField(Key, ClassPath) && !ClassPath.IsEmpty())
+                break;
+        }
+
         FGraphNodeCreator<UK2Node_SpawnActorFromClass> Creator(*Graph);
         UK2Node_SpawnActorFromClass* SpawnNode = Creator.CreateNode(false);
         SpawnNode->NodePosX = PosX;
         SpawnNode->NodePosY = PosY;
+        // Finalize() calls PostPlacedNewNode() before allocating pins, and this node's override
+        // asserts that its pins already exist.
+        SpawnNode->AllocateDefaultPins();
         Creator.Finalize();
         NewNode = SpawnNode;
+
+        // Must precede pin_defaults: choosing the class creates its Expose-on-Spawn pins.
+        if (!ClassPath.IsEmpty())
+        {
+            OutError = SetPinDefaultFromString(SpawnNode->GetClassPin(), ClassPath);
+            if (!OutError.IsEmpty())
+            {
+                Graph->RemoveNode(SpawnNode);
+                return nullptr;
+            }
+        }
     }
     else
     {
@@ -661,14 +748,21 @@ static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint
         for (auto& Pair : PinDefaults->Values)
         {
             // *Pair.Key yields const TCHAR* on both UE 5.7 (FString key) and 5.8 (UE::FSharedString key).
-            UEdGraphPin* Pin = FindPinByName(NewNode, FString(*Pair.Key), EGPD_Input);
-            if (Pin)
+            const FString PinName(*Pair.Key);
+            FString Value;
+            UEdGraphPin* Pin = FindPinByName(NewNode, PinName, EGPD_Input);
+            if (!Pin)
+                OutError = FString::Printf(TEXT("pin_defaults: input pin '%s' not found. Available: %s"), *PinName, *JoinInputPinNames(NewNode));
+            else if (!Pair.Value->TryGetString(Value))
+                OutError = FString::Printf(TEXT("pin_defaults: value for pin '%s' must be a string, number or bool."), *PinName);
+            else
+                OutError = SetPinDefaultFromString(Pin, Value);
+
+            if (!OutError.IsEmpty())
             {
-                FString Value;
-                if (Pair.Value->TryGetString(Value))
-                {
-                    Pin->DefaultValue = Value;
-                }
+                // Don't leave a half-configured node behind.
+                Graph->RemoveNode(NewNode);
+                return nullptr;
             }
         }
     }
@@ -1217,9 +1311,28 @@ FString UMCPythonHelper::AddComponentToBlueprint(UBlueprint* Blueprint,
     if (!SCS)
         return MakeJsonError(TEXT("Blueprint has no SimpleConstructionScript."));
 
-    UClass* CompClass = LoadClass<UActorComponent>(nullptr, *ComponentClassPath);
+    // The module in a /Script/ path is easy to get wrong for plugin classes, so fall back to the
+    // class name alone.
+    FString ShortName = ComponentClassPath;
+    ComponentClassPath.Split(TEXT("."), nullptr, &ShortName, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+    UClass* CompClass = ResolveClass(ComponentClassPath);
     if (!CompClass)
-        return MakeJsonError(FString::Printf(TEXT("Component class not found: %s"), *ComponentClassPath));
+        CompClass = ResolveClass(ShortName);
+    if (!CompClass)
+    {
+        TArray<FString> Similar;
+        for (TObjectIterator<UClass> It; It && Similar.Num() < 10; ++It)
+        {
+            if (It->IsChildOf(UActorComponent::StaticClass()) && !ShortName.IsEmpty() && It->GetName().Contains(ShortName))
+                Similar.Add(It->GetPathName());
+        }
+        return MakeJsonError(FString::Printf(TEXT("Component class not found: %s. %s"), *ComponentClassPath,
+            Similar.Num() > 0
+                ? *FString::Printf(TEXT("Similar: %s"), *FString::Join(Similar, TEXT(", ")))
+                : TEXT("If it comes from a plugin, check that the plugin is enabled and its module is loaded.")));
+    }
+    if (!CompClass->IsChildOf(UActorComponent::StaticClass()) || CompClass->HasAnyClassFlags(CLASS_Abstract))
+        return MakeJsonError(FString::Printf(TEXT("'%s' is not a component class that can be added."), *CompClass->GetPathName()));
 
     USCS_Node* NewNode = SCS->CreateNode(CompClass, FName(*ComponentName));
     if (!NewNode)
@@ -1423,37 +1536,17 @@ FString UMCPythonHelper::SetBlueprintNodePinDefault(UBlueprint* Blueprint,
 
     UEdGraphPin* Pin = FindPinByName(Node, PinName, EGPD_Input);
     if (!Pin)
-    {
-        TArray<FString> Names;
-        for (UEdGraphPin* P : Node->Pins) { if (P && !P->bHidden && P->Direction == EGPD_Input) Names.Add(P->GetName()); }
-        return MakeJsonError(FString::Printf(TEXT("Input pin '%s' not found. Available: %s"), *PinName, *FString::Join(Names, TEXT(", "))));
-    }
+        return MakeJsonError(FString::Printf(TEXT("Input pin '%s' not found. Available: %s"), *PinName, *JoinInputPinNames(Node)));
 
-    // For object-type pins, try loading the asset
-    if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Object ||
-        Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_SoftObject ||
-        Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class ||
-        Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_SoftClass)
-    {
-        UObject* Asset = StaticLoadObject(UObject::StaticClass(), nullptr, *Value);
-        if (!Asset)
-            return MakeJsonError(FString::Printf(TEXT("Could not load asset: %s"), *Value));
-        Pin->DefaultObject = Asset;
-        Pin->DefaultValue = TEXT("");
-    }
-    else
-    {
-        Pin->DefaultValue = Value;
-    }
-
-    FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+    const FString Error = SetPinDefaultFromString(Pin, Value);
+    if (!Error.IsEmpty())
+        return MakeJsonError(Error);
 
     TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
     R->SetBoolField(TEXT("success"), true);
     R->SetStringField(TEXT("message"), FString::Printf(TEXT("Set pin '%s' on '%s' to '%s'."), *PinName, *NodeName, *Value));
     return SerializeJsonObj(R);
 }
-
 
 // ─── SkeletalMesh / Skeleton Helpers ──────────────────────────────────────────
 
