@@ -177,7 +177,7 @@ class TestBlueprintActions(MCPTestCase):
                       property_name="Intensity", value="5000.0")
         self.assertSuccess(r)
 
-    # ── SpawnActor, pin defaults, component classes ──────────────────────────────
+    # ── node types, pin defaults, component events ──────────────────────────────
 
     def _try_add_node(self, **node_json):
         return self.call("blueprint_actions", "ue_add_blueprint_node",
@@ -236,6 +236,67 @@ class TestBlueprintActions(MCPTestCase):
                                target="GameplayStatics", pin_defaults=defaults)
             self.assertFalse(r.get("success"), defaults)
         self.assertEqual(self._node_count(), before)
+
+    def test_set_blueprint_pin_default(self):
+        self._skip_if_no_bp()
+        node = self._try_add_node(type="CallFunction", function_name="Delay", target="KismetSystemLibrary")["node_name"]
+
+        def set_default(value, pin="Duration"):
+            return self.call("blueprint_actions", "ue_set_blueprint_pin_default", asset_path=self._bp_path,
+                             node_name=node, pin_name=pin, default_value=value)
+        self.assertSuccess(set_default("2.5"))
+        self.assertEqual(float(self._pin(node, "Duration")["default_value"]), 2.5)
+        self.assertFalse(set_default("soon").get("success"))
+        self.assertFalse(set_default("1", pin="NoSuchPin").get("success"))
+        self.assertEqual(float(self._pin(node, "Duration")["default_value"]), 2.5)
+
+    def test_break_and_make_struct_nodes(self):
+        self._skip_if_no_bp()
+        for node_type in ("BreakStruct", "MakeStruct"):
+            self.assertFalse(self._try_add_node(type=node_type, struct_type="NoSuchStruct").get("success"))
+            r = self._try_add_node(type=node_type, struct_type="FInputChord")
+            self.assertSuccess(r)
+            self.assertGreater(len(r["pins"]), 1)
+            # Structs with a native function get a pointer to it instead of a broken node.
+            r = self._try_add_node(type=node_type, struct_type="Vector")
+            self.assertFalse(r.get("success"))
+            self.assertIn("CallFunction", r["message"])
+
+    def test_component_events(self):
+        self._skip_if_no_bp()
+        self._add_component("/Script/Engine.BoxComponent", "Trigger")
+        events = self.call("blueprint_actions", "ue_list_component_events",
+                           asset_path=self._bp_path, component_name="Trigger")
+        self.assertSuccess(events)
+        self.assertIn("OnComponentBeginOverlap", events["events"])
+
+        def bind(event, component="Trigger"):
+            return self.call("blueprint_actions", "ue_bind_component_event", asset_path=self._bp_path,
+                             component_name=component, event_name=event)
+        first = bind("OnComponentBeginOverlap")
+        self.assertSuccess(first)
+        self.assertFalse(first["already_existed"])
+        again = bind("on_component_begin_overlap")
+        self.assertSuccess(again)
+        self.assertTrue(again["already_existed"])
+        self.assertEqual(again["node_name"], first["node_name"])
+        self.assertFalse(bind("NoSuchEvent").get("success"))
+        self.assertFalse(bind("OnComponentHit", component="NoSuchComp").get("success"))
+        self.assertSuccess(self._try_add_node(type="ComponentBoundEvent", component_name="Trigger",
+                                          event_name="OnComponentHit"))
+        self._assert_compiles()
+
+    def test_call_function_on_component(self):
+        self._skip_if_no_bp()
+        self._add_component("/Script/Engine.AudioComponent", "Click")
+        call = self._try_add_node(type="CallFunction", function_name="Play", target="Click")
+        self.assertSuccess(call)
+        get = self._try_add_node(type="VariableGet", variable_name="Click")
+        self.assertSuccess(get)
+        self.assertSuccess(self.call("blueprint_actions", "ue_connect_blueprint_pins", asset_path=self._bp_path,
+                                     source_node=get["node_name"], source_pin="Click",
+                                     target_node=call["node_name"], target_pin="self"))
+        self._assert_compiles()
 
     def test_add_component_class_resolution(self):
         self._skip_if_no_bp()

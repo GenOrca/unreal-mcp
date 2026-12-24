@@ -140,7 +140,17 @@ def ue_list_blueprint_variables(asset_path: str = None) -> str:
 
 def ue_add_blueprint_node(asset_path: str = None, graph_name: str = "EventGraph",
                           node_json: dict = None) -> str:
-    """Adds a single node to a Blueprint graph."""
+    """Adds a single node to a Blueprint graph.
+
+    node_json needs 'type'; optional for all: pos_x, pos_y, pin_defaults ({pin: value}, asset paths
+    for object/class pins). Fields by type:
+      CallFunction: function_name, target (class, or a component/object variable of the Blueprint —
+        then connect a VariableGet of it to the 'self' pin)
+      SpawnActor: class_path          BreakStruct / MakeStruct: struct_type
+      ComponentBoundEvent: component_name, event_name
+      Event / CustomEvent: event_name  CastTo: cast_class  InputKey: key_name
+      VariableGet / VariableSet: variable_name  MacroInstance: macro_name  Branch, Sequence: none
+    """
     if asset_path is None:
         return json.dumps({"success": False, "message": "Required parameter 'asset_path' is missing."})
     if node_json is None:
@@ -173,6 +183,53 @@ def ue_connect_blueprint_pins(asset_path: str = None, graph_name: str = "EventGr
         result_json = unreal.MCPythonHelper.connect_blueprint_pins(
             bp, graph_name, source_node, source_pin, target_node, target_pin)
         return result_json
+    except Exception as e:
+        return json.dumps({"success": False, "message": str(e), "traceback": traceback.format_exc()})
+
+
+def ue_set_blueprint_pin_default(asset_path: str = None, graph_name: str = "EventGraph",
+                                 node_name: str = None, pin_name: str = None,
+                                 default_value: str = None) -> str:
+    """Sets the default value of an input pin; for object/class pins default_value is an asset path."""
+    for name, val in [("asset_path", asset_path), ("node_name", node_name),
+                      ("pin_name", pin_name), ("default_value", default_value)]:
+        if val is None:
+            return json.dumps({"success": False, "message": f"Required parameter '{name}' is missing."})
+    try:
+        bp, err = _load_asset(asset_path, unreal.Blueprint)
+        if err:
+            return err
+        if isinstance(default_value, bool):
+            default_value = str(default_value).lower()
+        return unreal.MCPythonHelper.set_blueprint_node_pin_default(
+            bp, graph_name, node_name, pin_name, str(default_value))
+    except Exception as e:
+        return json.dumps({"success": False, "message": str(e), "traceback": traceback.format_exc()})
+
+
+def ue_list_component_events(asset_path: str = None, component_name: str = None) -> str:
+    """Lists the bindable events of a Blueprint component (e.g. OnComponentHit)."""
+    if asset_path is None or component_name is None:
+        return json.dumps({"success": False, "message": "Required parameters: asset_path, component_name."})
+    try:
+        bp, err = _load_asset(asset_path, unreal.Blueprint)
+        if err:
+            return err
+        return unreal.MCPythonHelper.list_component_events(bp, component_name)
+    except Exception as e:
+        return json.dumps({"success": False, "message": str(e), "traceback": traceback.format_exc()})
+
+
+def ue_bind_component_event(asset_path: str = None, component_name: str = None, event_name: str = None,
+                            graph_name: str = "EventGraph", pos_x: float = 0.0, pos_y: float = 0.0) -> str:
+    """Creates the event node bound to a Blueprint component's delegate (returns the existing one if bound)."""
+    if asset_path is None or component_name is None or event_name is None:
+        return json.dumps({"success": False, "message": "Required parameters: asset_path, component_name, event_name."})
+    try:
+        bp, err = _load_asset(asset_path, unreal.Blueprint)
+        if err:
+            return err
+        return unreal.MCPythonHelper.bind_component_event(bp, component_name, event_name, graph_name, pos_x, pos_y)
     except Exception as e:
         return json.dumps({"success": False, "message": str(e), "traceback": traceback.format_exc()})
 

@@ -41,6 +41,8 @@
 // Blueprint graph includes
 #include "K2Node_Event.h"
 #include "K2Node_ComponentBoundEvent.h"
+#include "K2Node_BreakStruct.h"
+#include "K2Node_MakeStruct.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_IfThenElse.h"
@@ -361,6 +363,20 @@ static UClass* ResolveClass(const FString& Name)
     return Cast<UClass>(Loaded);
 }
 
+/** Finds a struct by full path or bare name; the C++ 'F' prefix is optional. */
+static UScriptStruct* ResolveStruct(const FString& Name)
+{
+    if (Name.IsEmpty())
+        return nullptr;
+    if (Name.Contains(TEXT("/")))
+        return LoadObject<UScriptStruct>(nullptr, *Name, nullptr, LOAD_NoWarn | LOAD_Quiet);
+
+    UScriptStruct* Struct = FindFirstObject<UScriptStruct>(*Name, EFindFirstObjectOptions::NativeFirst);
+    if (!Struct && Name.StartsWith(TEXT("F"), ESearchCase::CaseSensitive))
+        Struct = FindFirstObject<UScriptStruct>(*Name.RightChop(1), EFindFirstObjectOptions::NativeFirst);
+    return Struct;
+}
+
 /** Sets an input pin default the way the editor does. Returns an error message, empty on success. */
 static FString SetPinDefaultFromString(UEdGraphPin* Pin, const FString& Value)
 {
@@ -407,6 +423,94 @@ static FString JoinInputPinNames(const UEdGraphNode* Node)
     return FString::Join(Names, TEXT(", "));
 }
 
+/** Finds an object variable (own/inherited component, or any object reference) on the Blueprint. */
+static FObjectProperty* FindObjectVariable(UBlueprint* Blueprint, const FString& VariableName)
+{
+    const FName Name(*VariableName);
+    FObjectProperty* Property = FindFProperty<FObjectProperty>(Blueprint->SkeletonGeneratedClass, Name);
+
+    // A component that was just added has no property until the skeleton is regenerated.
+    if (!Property && Blueprint->SimpleConstructionScript && Blueprint->SimpleConstructionScript->FindSCSNode(Name))
+    {
+        FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+        Property = FindFProperty<FObjectProperty>(Blueprint->SkeletonGeneratedClass, Name);
+    }
+    return Property;
+}
+
+static FObjectProperty* FindComponentVariable(UBlueprint* Blueprint, const FString& ComponentName, FString& OutError)
+{
+    FObjectProperty* Property = FindObjectVariable(Blueprint, ComponentName);
+    if (!Property || !Property->PropertyClass || !Property->PropertyClass->IsChildOf(UActorComponent::StaticClass()))
+    {
+        OutError = FString::Printf(TEXT("Component '%s' not found on Blueprint '%s'."), *ComponentName, *Blueprint->GetName());
+        return nullptr;
+    }
+    return Property;
+}
+
+static TArray<FMulticastDelegateProperty*> GetAssignableEvents(const UClass* Class)
+{
+    TArray<FMulticastDelegateProperty*> Events;
+    for (TFieldIterator<FMulticastDelegateProperty> It(Class); It; ++It)
+    {
+        if (It->HasAnyPropertyFlags(CPF_BlueprintAssignable))
+            Events.Add(*It);
+    }
+    return Events;
+}
+
+/** Returns the node bound to a component's event, creating it in Graph if there is none yet. */
+static UK2Node_ComponentBoundEvent* FindOrCreateComponentEvent(UBlueprint* Blueprint, UEdGraph* Graph,
+    const FString& ComponentName, const FString& EventName, int32 PosX, int32 PosY, bool& bOutAlreadyExisted, FString& OutError)
+{
+    bOutAlreadyExisted = false;
+    if (!Blueprint->UbergraphPages.Contains(Graph))
+    {
+        OutError = FString::Printf(TEXT("Component events can only be placed in an event graph, not '%s'."), *Graph->GetName());
+        return nullptr;
+    }
+
+    FObjectProperty* ComponentProperty = FindComponentVariable(Blueprint, ComponentName, OutError);
+    if (!ComponentProperty)
+        return nullptr;
+
+    // Python spells OnComponentHit as on_component_hit; accept both.
+    const FString Wanted = EventName.Replace(TEXT("_"), TEXT(""));
+    FMulticastDelegateProperty* Event = nullptr;
+    TArray<FString> Available;
+    for (FMulticastDelegateProperty* Candidate : GetAssignableEvents(ComponentProperty->PropertyClass))
+    {
+        Available.Add(Candidate->GetName());
+        if (Candidate->GetName().Replace(TEXT("_"), TEXT("")).Equals(Wanted, ESearchCase::IgnoreCase))
+        {
+            Event = Candidate;
+            break;
+        }
+    }
+    if (!Event)
+    {
+        OutError = FString::Printf(TEXT("Event '%s' not found on %s. Available: %s"),
+            *EventName, *ComponentProperty->PropertyClass->GetName(), *FString::Join(Available, TEXT(", ")));
+        return nullptr;
+    }
+
+    if (const UK2Node_ComponentBoundEvent* Existing = FKismetEditorUtilities::FindBoundEventForComponent(
+        Blueprint, Event->GetFName(), ComponentProperty->GetFName()))
+    {
+        bOutAlreadyExisted = true;
+        return const_cast<UK2Node_ComponentBoundEvent*>(Existing);
+    }
+
+    FGraphNodeCreator<UK2Node_ComponentBoundEvent> Creator(*Graph);
+    UK2Node_ComponentBoundEvent* EventNode = Creator.CreateNode(false);
+    EventNode->InitializeComponentBoundEventParams(ComponentProperty, Event);
+    EventNode->NodePosX = PosX;
+    EventNode->NodePosY = PosY;
+    Creator.Finalize();
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+    return EventNode;
+}
 
 static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint, const TSharedPtr<FJsonObject>& NodeJson, FString& OutError)
 {
@@ -442,6 +546,14 @@ static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint
             UClass* Cls = FindObject<UClass>(nullptr, *FString::Printf(TEXT("/Script/Engine.%s"), *TargetClass));
             if (!Cls)
                 Cls = FindFirstObject<UClass>(*TargetClass, EFindFirstObjectOptions::NativeFirst);
+            if (!Cls)
+                Cls = ResolveClass(TargetClass);
+            // Not a class: a component (or other object variable) of this Blueprint.
+            if (!Cls)
+            {
+                if (const FObjectProperty* Variable = FindObjectVariable(Blueprint, TargetClass))
+                    Cls = Variable->PropertyClass;
+            }
             if (Cls)
                 TargetFunc = Cls->FindFunctionByName(FName(*FunctionName));
         }
@@ -735,9 +847,79 @@ static UEdGraphNode* CreateBPNodeFromJson(UEdGraph* Graph, UBlueprint* Blueprint
             }
         }
     }
+    else if (NodeType == TEXT("BreakStruct") || NodeType == TEXT("MakeStruct"))
+    {
+        const bool bBreak = NodeType == TEXT("BreakStruct");
+        FString StructName;
+        if (!NodeJson->TryGetStringField(TEXT("struct_type"), StructName))
+        {
+            OutError = FString::Printf(TEXT("%s node missing 'struct_type'."), *NodeType);
+            return nullptr;
+        }
+        UScriptStruct* Struct = ResolveStruct(StructName);
+        if (!Struct)
+        {
+            OutError = FString::Printf(TEXT("Struct type '%s' not found."), *StructName);
+            return nullptr;
+        }
+
+        // Vector, Rotator, Transform... have a dedicated function; the generic node won't compile.
+        const FName NativeFunctionKey = bBreak ? FBlueprintMetadata::MD_NativeBreakFunction : FBlueprintMetadata::MD_NativeMakeFunction;
+        if (Struct->HasMetaData(NativeFunctionKey))
+        {
+            OutError = FString::Printf(TEXT("%s does not support '%s'. Use a CallFunction node for '%s' instead."),
+                *NodeType, *Struct->GetName(), *Struct->GetMetaData(NativeFunctionKey));
+            return nullptr;
+        }
+        if (!UEdGraphSchema_K2::IsAllowableBlueprintVariableType(Struct))
+        {
+            OutError = FString::Printf(TEXT("Struct '%s' is not a Blueprint type."), *Struct->GetName());
+            return nullptr;
+        }
+
+        auto CreateStructNode = [&](auto Creator)
+        {
+            auto* StructNode = Creator->CreateNode(false);
+            StructNode->StructType = Struct;
+            StructNode->NodePosX = PosX;
+            StructNode->NodePosY = PosY;
+            Creator->Finalize();
+            NewNode = StructNode;
+        };
+        if (bBreak)
+        {
+            FGraphNodeCreator<UK2Node_BreakStruct> Creator(*Graph);
+            CreateStructNode(&Creator);
+        }
+        else
+        {
+            FGraphNodeCreator<UK2Node_MakeStruct> Creator(*Graph);
+            CreateStructNode(&Creator);
+        }
+    }
+    else if (NodeType == TEXT("ComponentBoundEvent"))
+    {
+        FString ComponentName, EventName;
+        if (!NodeJson->TryGetStringField(TEXT("component_name"), ComponentName) ||
+            !(NodeJson->TryGetStringField(TEXT("event_name"), EventName) || NodeJson->TryGetStringField(TEXT("delegate_name"), EventName)))
+        {
+            OutError = TEXT("ComponentBoundEvent node needs 'component_name' and 'event_name'.");
+            return nullptr;
+        }
+        bool bAlreadyExisted = false;
+        UK2Node_ComponentBoundEvent* EventNode = FindOrCreateComponentEvent(
+            Blueprint, Graph, ComponentName, EventName, PosX, PosY, bAlreadyExisted, OutError);
+        if (EventNode && EventNode->GetGraph() != Graph)
+        {
+            OutError = FString::Printf(TEXT("'%s' on '%s' is already bound in graph '%s'."),
+                *EventName, *ComponentName, *EventNode->GetGraph()->GetName());
+            return nullptr;
+        }
+        return EventNode; // has no input pins, so no pin_defaults to apply
+    }
     else
     {
-        OutError = FString::Printf(TEXT("Unknown node type '%s'. Supported: CallFunction, Event, CustomEvent, CastTo, Branch, Sequence, VariableGet, VariableSet, MacroInstance, InputKey, SpawnActor."), *NodeType);
+        OutError = FString::Printf(TEXT("Unknown node type '%s'. Supported: CallFunction, Event, CustomEvent, CastTo, Branch, Sequence, VariableGet, VariableSet, MacroInstance, InputKey, SpawnActor, BreakStruct, MakeStruct, ComponentBoundEvent."), *NodeType);
         return nullptr;
     }
 
@@ -1547,6 +1729,66 @@ FString UMCPythonHelper::SetBlueprintNodePinDefault(UBlueprint* Blueprint,
     R->SetStringField(TEXT("message"), FString::Printf(TEXT("Set pin '%s' on '%s' to '%s'."), *PinName, *NodeName, *Value));
     return SerializeJsonObj(R);
 }
+
+// ─── Component Events ────────────────────────────────────────────────────────
+
+FString UMCPythonHelper::ListComponentEvents(UBlueprint* Blueprint, const FString& ComponentName)
+{
+    if (!Blueprint)
+        return MakeJsonError(TEXT("Invalid Blueprint."));
+
+    FString Error;
+    const FObjectProperty* ComponentProperty = FindComponentVariable(Blueprint, ComponentName, Error);
+    if (!ComponentProperty)
+        return MakeJsonError(Error);
+
+    TArray<TSharedPtr<FJsonValue>> Events;
+    for (const FMulticastDelegateProperty* Event : GetAssignableEvents(ComponentProperty->PropertyClass))
+        Events.Add(MakeShared<FJsonValueString>(Event->GetName()));
+
+    TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
+    R->SetBoolField(TEXT("success"), true);
+    R->SetStringField(TEXT("component"), ComponentName);
+    R->SetStringField(TEXT("component_class"), ComponentProperty->PropertyClass->GetName());
+    R->SetArrayField(TEXT("events"), Events);
+    return SerializeJsonObj(R);
+}
+
+FString UMCPythonHelper::BindComponentEvent(UBlueprint* Blueprint, const FString& ComponentName,
+    const FString& EventName, const FString& GraphName, float PosX, float PosY)
+{
+    if (!Blueprint)
+        return MakeJsonError(TEXT("Invalid Blueprint."));
+
+    UEdGraph* Graph = FindGraphByName(Blueprint, GraphName);
+    if (!Graph)
+        return MakeJsonError(FString::Printf(TEXT("Graph '%s' not found."), *GraphName));
+
+    FString Error;
+    bool bAlreadyExisted = false;
+    const UK2Node_ComponentBoundEvent* Node = FindOrCreateComponentEvent(
+        Blueprint, Graph, ComponentName, EventName, (int32)PosX, (int32)PosY, bAlreadyExisted, Error);
+    if (!Node)
+        return MakeJsonError(Error);
+
+    TArray<TSharedPtr<FJsonValue>> Pins;
+    for (const UEdGraphPin* Pin : Node->Pins)
+    {
+        if (Pin && !Pin->bHidden)
+            Pins.Add(MakeShared<FJsonValueString>(Pin->GetName()));
+    }
+
+    TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
+    R->SetBoolField(TEXT("success"), true);
+    R->SetStringField(TEXT("component"), ComponentName);
+    R->SetStringField(TEXT("event"), Node->DelegatePropertyName.ToString());
+    R->SetStringField(TEXT("graph"), Node->GetGraph()->GetName());
+    R->SetStringField(TEXT("node_name"), Node->GetName());
+    R->SetArrayField(TEXT("pins"), Pins);
+    R->SetBoolField(TEXT("already_existed"), bAlreadyExisted);
+    return SerializeJsonObj(R);
+}
+
 
 // ─── SkeletalMesh / Skeleton Helpers ──────────────────────────────────────────
 
