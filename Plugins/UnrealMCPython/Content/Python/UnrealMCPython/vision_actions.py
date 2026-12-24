@@ -132,7 +132,7 @@ def ue_capture_from(location: list = None, rotation: list = None,
         if not world:
             return json.dumps({"success": False, "message": "No editor world is open."})
         loc = unreal.Vector(float(location[0]), float(location[1]), float(location[2]))
-        rot = unreal.Rotator(float(rotation[0]), float(rotation[1]), float(rotation[2]))
+        rot = unreal.Rotator(pitch=float(rotation[0]), yaw=float(rotation[1]), roll=float(rotation[2]))
         img, w, h = _capture_scene(world, loc, rot, width, height, fov)
         return json.dumps({"success": True, "image_data": img, "width": w, "height": h,
                            "camera_location": location, "camera_rotation": rotation})

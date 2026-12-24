@@ -347,11 +347,10 @@ def _gltf_status_path(destination_path: str) -> str:
 
 def ue_import_gltf(file_path: str = None, destination_path: str = None) -> str:
     """Imports a .glb/.gltf via Interchange, deferred to the editor tick. Poll get_gltf_import_status for the result."""
-    # glTF import goes through Interchange, which is async (task-graph based). Driving it
-    # synchronously from the MCP game-thread task re-enters the task graph and crashes
-    # (RecursionGuard assertion). There is no legacy synchronous glTF factory in UE 5.7
-    # (unlike FBX), so we schedule the import on the next editor tick — outside our task —
-    # and report the result via a status sidecar polled by get_gltf_import_status.
+    # glTF import goes through Interchange, which is async (task-graph based) and can outlast
+    # the client's socket timeout. There is no legacy synchronous glTF factory in UE 5.7
+    # (unlike FBX), so we schedule the import on the next editor tick and report the result
+    # via a status sidecar polled by get_gltf_import_status.
     if file_path is None or destination_path is None:
         return json.dumps({"success": False, "message": "Required parameters: file_path, destination_path."})
     try:

@@ -167,7 +167,7 @@ def ue_set_viewport_camera(location: list = None, rotation: list = None) -> str:
         ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
         ues.set_level_viewport_camera_info(
             unreal.Vector(float(location[0]), float(location[1]), float(location[2])),
-            unreal.Rotator(float(rotation[0]), float(rotation[1]), float(rotation[2])))
+            unreal.Rotator(pitch=float(rotation[0]), yaw=float(rotation[1]), roll=float(rotation[2])))
         return json.dumps({"success": True, "location": location, "rotation": rotation})
     except Exception as e:
         return json.dumps({"success": False, "message": str(e), "traceback": traceback.format_exc()})

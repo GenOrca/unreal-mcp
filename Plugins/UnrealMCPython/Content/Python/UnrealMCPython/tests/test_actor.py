@@ -320,6 +320,39 @@ class TestActorActions(MCPTestCase):
         self.assertSuccess(r)
         self.assertAlmostEqual(r["value"], 12345.0, places=1)
 
+    def test_component_property_type_conversion(self):
+        r = self.call("actor_actions", "ue_spawn_from_class",
+                      class_path="/Script/Engine.TextRenderActor", location=[0, 0, 900])
+        self.assertSuccess(r)
+        label = r["actor_label"]
+        try:
+            comp = next(c["name"] for c in self.call("actor_actions", "ue_list_actor_components",
+                        actor_label=label)["components"] if "TextRender" in c["class"])
+
+            def set_prop(name, value):
+                return self.call("actor_actions", "ue_set_component_property", actor_label=label,
+                                 component_name=comp, property_name=name, value=value)
+
+            for value in ({"R": 0, "G": 255, "B": 65, "A": 255}, [0, 255, 65, 255], [0, 255, 65]):
+                r = set_prop("TextRenderColor", value)
+                self.assertSuccess(r)
+                self.assertEqual(r["value"], [0, 255, 65, 255])
+            for value in ("EHTA_Center", "EHorizTextAligment::EHTA_Center"):
+                r = set_prop("HorizontalAlignment", value)
+                self.assertSuccess(r)
+                self.assertIn("CENTER", r["value"].upper())
+            for value in ([10, -80, 20], {"Pitch": 10, "Yaw": -80, "Roll": 20}):
+                r = set_prop("RelativeRotation", value)
+                self.assertSuccess(r)
+                for got, want in zip(r["value"], (10, -80, 20)):
+                    self.assertAlmostEqual(got, want, places=3)
+            # Bad values fail instead of silently writing zeros.
+            for name, value in (("HorizontalAlignment", "Middle"), ("TextRenderColor", {"Red": 1}),
+                                ("RelativeRotation", [1, 2])):
+                self.assertFalse(set_prop(name, value).get("success"), name)
+        finally:
+            self.delete_actor_by_label(label)
+
     def test_get_component_property_unknown(self):
         self.assertIsNotNone(self._actor_label, "no setUp actor")
         r = self.call("actor_actions", "ue_get_component_property",

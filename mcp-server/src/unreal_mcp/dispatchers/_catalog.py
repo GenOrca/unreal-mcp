@@ -391,6 +391,10 @@ CATALOG = {
             'params': "asset_path, graph_name='EventGraph', x_step=380.0, y_step=200.0",
             'doc': 'Auto-lays out all nodes in a Blueprint graph using DAG topological sort.',
         },
+        'bind_component_event': {
+            'params': "asset_path, component_name, event_name, graph_name='EventGraph', pos_x=0.0, pos_y=0.0",
+            'doc': "Creates the event node bound to a Blueprint component's delegate (returns the existing one if bound).",
+        },
         'build_blueprint_graph': {
             'params': "asset_path, graph_name='EventGraph', graph_structure",
             'doc': 'Builds a Blueprint graph from JSON adjacency list.',
@@ -431,6 +435,10 @@ CATALOG = {
             'params': "asset_path, filter=''",
             'doc': 'Lists callable functions available in a Blueprint context.',
         },
+        'list_component_events': {
+            'params': 'asset_path, component_name',
+            'doc': 'Lists the bindable events of a Blueprint component (e.g. OnComponentHit).',
+        },
         'remove_blueprint_node': {
             'params': "asset_path, graph_name='EventGraph', node_name",
             'doc': 'Removes a node from a Blueprint graph.',
@@ -442,6 +450,10 @@ CATALOG = {
         'set_blueprint_node_position': {
             'params': "asset_path, graph_name='EventGraph', node_name, pos_x=0.0, pos_y=0.0",
             'doc': 'Sets the canvas position of a node in a Blueprint graph.',
+        },
+        'set_blueprint_pin_default': {
+            'params': "asset_path, graph_name='EventGraph', node_name, pin_name, default_value",
+            'doc': 'Sets the default value of an input pin; for object/class pins default_value is an asset path.',
         },
         'set_component_property': {
             'params': 'asset_path, component_name, property_name, value',

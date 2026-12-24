@@ -282,6 +282,15 @@ public:
         const FString& PinName,
         const FString& Value);
 
+    /** List the events (BlueprintAssignable delegates) of a Blueprint's component. Returns JSON. */
+    UFUNCTION(BlueprintCallable, Category="Editor|MCPython")
+    static FString ListComponentEvents(UBlueprint* Blueprint, const FString& ComponentName);
+
+    /** Create (or find) the event-graph node bound to a component's delegate. Returns JSON. */
+    UFUNCTION(BlueprintCallable, Category="Editor|MCPython")
+    static FString BindComponentEvent(UBlueprint* Blueprint, const FString& ComponentName,
+        const FString& EventName, const FString& GraphName, float PosX, float PosY);
+
     // ─── SkeletalMesh / Skeleton Helpers ──────────────────────────────────────
     // Python does not expose reference-skeleton bone enumeration, and
     // USkeletalMeshSocket::SocketName is read-only via Python reflection.
